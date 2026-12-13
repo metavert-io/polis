@@ -1,0 +1,11 @@
+node_modules/
+.daedala/
+web/dist/
+dist/
+web/public/data/
+out/
+*.log
+.DS_Store
+local/
+/assets-src
+web/public/textures/

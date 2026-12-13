@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Polis</title>
+  <link rel="stylesheet" href="./src/style.css" />
+</head>
+<body>
+  <div id="top"></div>
+  <div id="hud"><div class="k">Daedala → three.js WebGPU · a land made by geology and water, a city made by the land</div><div class="t">Polis</div>
+    <div class="s" id="hint"></div><div class="st" id="status"></div></div>
+  <div id="panel"></div>
+  <div id="timeline"><div id="tl-fill"></div><div id="tl-label"></div></div>
+  <div id="caption"><div class="k" id="cap-k"></div><div class="t" id="cap-t"></div></div>
+  <div id="toast"></div>
+  <div id="err"></div>
+  <div id="start">
+    <div class="k">Daedala · three.js WebGPU</div>
+    <div class="t">Polis</div>
+    <div class="s">Shape a coast with a few gestures and watch millions of years carve it: mountains rise, rivers cut their valleys,
+      glaciers come and go, the sea floods the valleys. Then a town is founded where the land says it should be, and grows
+      through the centuries into a city. Everything is simulated in your browser.</div>
+    <div id="bar"><div id="fill"></div></div><div id="load">Starting…</div>
+    <div class="row main"><button id="go-tour" disabled>Watch it happen <span>about three and a half minutes</span></button></div>
+    <div class="row"><button id="go-shape" class="alt" disabled>Shape a world<span>sliders, drawing, deep time</span></button>
+      <button id="go-explore" class="alt" disabled>Explore<span>fly and walk the land and the city</span></button></div>
+  </div>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

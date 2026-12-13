@@ -1,0 +1,54 @@
+{
+  "name": "polis",
+  "title": "Polis",
+  "description": "A land shaped by geology and water, and a city that grows on it: deep time, rivers, climate and a city through the centuries, simulated with Daedala and shown live in three.js WebGPU.",
+  "thumbnail": {
+    "src": "thumbnail.jpg",
+    "alt": "Polis from the air at golden hour: the city and its towers along a winding river that runs out to the bay, under an orange glow on the horizon."
+  },
+  "cli": "node --import ./tools/register.mjs tools/daedala-cli.mjs",
+  "scenes": [
+    "scenes/world.ts",
+    "scenes/city.ts",
+    "scenes/economy.ts",
+    "scenes/trees.ts",
+    "scenes/ships.ts",
+    "scenes/harbour.ts",
+    "scenes/transport.ts",
+    "scenes/fire.ts",
+    "scenes/air.ts"
+  ],
+  "bakes": [
+    {
+      "name": "bake",
+      "run": "node --import ./tools/register.mjs bake.mjs",
+      "outputs": [
+        "web/public/data/world-default.*",
+        "web/public/data/city/**",
+        "web/public/data/trees/**",
+        "web/public/data/ships/**",
+        "web/public/data/fire/**"
+      ],
+      "scenes": [
+        "scenes/city.bake.ts",
+        "scenes/trees.ts",
+        "scenes/ships.ts",
+        "scenes/fire.bake.ts"
+      ],
+      "doc": "The default world (deep time on the GPU, then the pack), the city's weathering tiles, the fire's collapses (fracture and rigid baked into VATs), the trees, the ships (hulls from their lines, booleans, bevels, far levels remeshed); each step is skipped when its output is newer than its sources, unless FORCE=1."
+    }
+  ],
+  "outputs": [
+    "web/public/data/**"
+  ],
+  "params": "daedala.params.json",
+  "page": {
+    "dev": "http://127.0.0.1:5173/",
+    "preview": "http://127.0.0.1:4173/",
+    "run": "npm run dev",
+    "build": "npx vite build web",
+    "dist": "web/dist",
+    "shot": "node tools/shot.mjs <url> <out.png>"
+  },
+  "daedala": ">=0.1.0"
+}
