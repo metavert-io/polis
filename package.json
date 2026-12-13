@@ -18,7 +18,7 @@
     "shot": "node tools/shot.mjs"
   },
   "dependencies": {
-    "daedala": "github:metavert-io/daedala",
+    "daedala": "github:metavert-io/daedala#v0.1.1",
     "three": "0.187.0"
   },
   "devDependencies": {

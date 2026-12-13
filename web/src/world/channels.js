@@ -41,3 +41,12 @@ export function packSegments(segs) {
   segs.forEach((s, i) => a.set([s.ax, s.az, s.bx, s.bz, s.ay, s.by, s.ha, s.hb, s.da, s.db, s.q, 0], i * 12));
   return a;
 }
+// how far (m) a point is outside the bank of the river nearest it (negative in the water; Infinity with no river near):
+// the grid's water cells mark only a river's middle, its bed reaches the bankfull half-width either side
+export function bankOffset(ch, grid, x, z) {
+  const { nx, nz, dx, origin: [x0, z0] } = grid, i = Math.floor((x - x0) / dx), k = Math.floor((z - z0) / dx);
+  if (i < 0 || k < 0 || i >= nx || k >= nz) return Infinity;
+  const s = ch.cellSeg[k * nx + i]; if (s < 0) return Infinity;
+  const seg = ch.segs[s], ex = seg.bx - seg.ax, ez = seg.bz - seg.az, l2 = ex * ex + ez * ez || 1, t = Math.max(0, Math.min(1, ((x - seg.ax) * ex + (z - seg.az) * ez) / l2));
+  return Math.hypot(x - seg.ax - ex * t, z - seg.az - ez * t) - (seg.ha + (seg.hb - seg.ha) * t);
+}

@@ -10,6 +10,7 @@
 //   - the market's stalls in the square (awnings, trestles, produce), the village well and the square's fountain;
 //   - barges and rowing boats on the river by the bridges (the ships in the harbour are ships/).
 import * as THREE from 'three/webgpu';
+import { bankOffset } from '../world/channels.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { attribute, instancedBufferAttribute, positionGeometry, normalGeometry, vec3, vec4, float, step, mix, hash, smoothstep, sin, cos, uniformArray, int, floor, length, cameraPosition, time, select, instanceIndex, mx_noise_float, positionWorld, max } from 'three/tsl';
 import { pointInPolygon, distToPolyline, inset, minAreaRect, centroid, signedArea } from 'daedala/city';
@@ -161,7 +162,9 @@ export function createDress(plan, { look, ground, world, inOld, lite }) {
 
   // ---------------------------------------------------------------- trees: grown near, simple crowns far (chunked, hidden near)
   let farTrees = null;
-  const NEAR_T = 220, treeList = plan.trees.map(([x, z, born, kind], i) => ({ x, z, y: ground(x, z), born, kind, h: Math.abs(rnd(i * 1.3)), turn: rnd(i * 2.9) * Math.PI * 2 }));
+  // (none drawn standing in water: a park laid across a river, its trees scattered over the whole of it, keeps them on its banks)
+  const inWater = (x, z) => (world.channels && bankOffset(world.channels, world.pack.grid, x, z) < 1) || !!world.waterAt(x, z).kind;
+  const NEAR_T = 220, treeList = plan.trees.map(([x, z, born, kind], i) => ({ x, z, y: ground(x, z), born, kind, h: Math.abs(rnd(i * 1.3)), turn: rnd(i * 2.9) * Math.PI * 2 })).filter(t => !inWater(t.x, t.z));
   {
     const C = plan.site.centre, cs = 2 * BOX / CH, bins = Array.from({ length: CH * CH }, () => []);
     treeList.forEach(t => { const i = Math.max(0, Math.min(CH - 1, Math.floor((t.x - C[0] + BOX) / cs))), k = Math.max(0, Math.min(CH - 1, Math.floor((t.z - C[1] + BOX) / cs))); bins[k * CH + i].push(t); });

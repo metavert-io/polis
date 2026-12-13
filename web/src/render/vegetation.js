@@ -17,6 +17,7 @@ import { createTileCache } from 'daedala/nodes/terrain';
 import { bakeImpostors, captureMaterials } from 'daedala/nodes/impostor';
 import { createForest, hash01 } from 'daedala/nodes/forest';
 import { sampleBL } from '../world/detail.js';
+import { bankOffset } from '../world/channels.js';
 import { loadTrees, treeMaterials } from './trees.js';
 
 const TILE = 256, NEAR = [110, 150], LOW = 50, SPACING = 3.6, JITTER = 0.85, CLUMP = { size: 30, amount: 0.5 }, DENSITY = 0.06;
@@ -140,7 +141,9 @@ export function createVegetation(renderer, { world, U: PU, terrain }) {
       return select(inside, obstNode.element(int(max(k, 0)).mul(OB.nx).add(int(max(i, 0)))), float(0)); };
     const density = xz => { const c = terrain.cellAt(xz), d = terrain.vegBL(xz).mul(DENSITY).add(select(c.biome.round().equal(3), float(0.0008), float(0)));
       const cv = terrain.coverNearest(xz).round(), cleared = cv.equal(1).or(cv.equal(2)).or(cv.equal(4)).or(cv.equal(6)).or(cv.equal(7)).or(cv.equal(8));
-      return select(c.wet.greaterThan(0.5).or(c.slope.greaterThan(1.1)).or(terrain.editWeightNearest(xz).greaterThan(0.4)).or(ob(xz).greaterThan(0)).or(cleared), float(0), d); };
+      // (and none in a river's bed: the grid's water cells mark only its middle)
+      const rv = terrain.riverNode(xz), inRiver = rv.z.greaterThan(0.5).and(rv.x.lessThan(1.5));
+      return select(c.wet.greaterThan(0.5).or(c.slope.greaterThan(1.1)).or(terrain.editWeightNearest(xz).greaterThan(0.4)).or(ob(xz).greaterThan(0)).or(cleared).or(inRiver), float(0), d); };
     const species = (xz, u, site) => {
       const base = int(terrain.cellAt(xz).biome.round()).mul(5); let sp = float(-1);
       for (let j = 4; j >= 0; j--) sp = select(u.lessThan(CUM.element(base.add(j))), SPX.element(base.add(j)), sp);
@@ -158,7 +161,7 @@ export function createVegetation(renderer, { world, U: PU, terrain }) {
     const g = pack.grid, F = pack.fields, x0 = ti * TILE, z0 = tk * TILE;
     const cellOf = (x, z) => Math.min(g.nz - 1, Math.max(0, Math.floor((z - g.origin[1]) / g.dx))) * g.nx + Math.min(g.nx - 1, Math.max(0, Math.floor((x - g.origin[0]) / g.dx)));
     const r = scatterArea({ x0, z0, x1: x0 + TILE, z1: z0 + TILE, spacing: SPACING, jitter: JITTER, seed, clump: CLUMP,
-      density: (x, z) => { const c = cellOf(x, z); if (F.water[c] || F.slope[c] > 1.1) return 0; if (clear && clear(x, z)) return 0; if (cover && CLEARED[coverAt(cover, x, z)]) return 0; return sampleBL(F.vegetation, g, x, z) * DENSITY + (F.biome[c] === 3 ? 0.0008 : 0); },
+      density: (x, z) => { const c = cellOf(x, z); if (F.water[c] || F.slope[c] > 1.1) return 0; if (clear && clear(x, z)) return 0; if (world.channels && bankOffset(world.channels, g, x, z) < 1.5) return 0; if (cover && CLEARED[coverAt(cover, x, z)]) return 0; return sampleBL(F.vegetation, g, x, z) * DENSITY + (F.biome[c] === 3 ? 0.0008 : 0); },
       pick: (x, z, u) => pickSpecies(F.biome[cellOf(x, z)], u) });
     const out = [];
     for (let i = 0; i < r.count; i++) { const x = r.x[i], z = r.z[i]; out.push({ x, z, y: world.heightAt(x, z), sp: SPECIES[r.species[i]], s: r.scale[i], turn: r.turn[i], hk: hash01(seed, Math.floor(x / SPACING), Math.floor(z / SPACING), 9) }); }
