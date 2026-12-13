@@ -22,6 +22,9 @@ The land:
 | Lakes at their spill level, discharge and stream orders, rivers with their width and depth from their flow | `daedala/solvers/hydrology` |
 | Forests, heath, marsh and beaches where the climate puts them | `daedala/solvers/ecoscatter`; trees grown with `conifer`, `colonize`, `treeskeleton`, `sweep` and `needles`, impostors to 3.5 km (`daedala/nodes/impostor`, `daedala/nodes/forest`) |
 | The ground from 20 km up to a metre from the camera; the sky's light and haze | `daedala/nodes/terrain`, `daedala/nodes/sky` |
+| The ground's look: photo-scanned materials whose tiles never show, blended by their own relief at two scales; the city's land cover and the biomes drawn with clean edges instead of their grid cells; hedges, rows and field edges filtered over the pixel; wet banks and shores | `daedala/nodes/ground` |
+| Grass near the camera: blades on lattices fixed in the world, placed on the GPU and rooted on the ground as drawn, where the land is meadow, pasture or lawn, in the ground's own colours | `daedala/nodes/grass` |
+| Rivers and lakes: ripples carried downstream at the river's speed, the bed seen through the water and coloured by the depth the light crosses, the banks and buildings reflected near the camera and the sky beyond, white water in the shallows, the rapids and round bridge piers, a soft shoreline | `daedala/nodes/water`, `daedala/solvers/medium` |
 | The sea, and ships floating on it | `daedala/solvers/ocean` |
 | A 100-year storm flooding the river through the city, with its buildings and walls as obstacles | `daedala/solvers/swe` |
 
@@ -41,9 +44,9 @@ The city:
 ## Daedala features used
 
 - **Ops in its scenes:** `facade`, `weather`, `fracture`, `rigid`, `vat`, `cloth`, `boolean`, `bevel`, `remesh`, `box`, `conifer`, `colonize`, `treeskeleton`, `sweep`, `needles`, `generate`, `blast`, `transform`, `merge`, `wrangle`, `assert`.
-- **Live in the page:** `daedala/solvers/tectonics`, `daedala/solvers/streampower`, `daedala/solvers/climate`, `daedala/solvers/hydrology`, `daedala/solvers/ecoscatter`, `daedala/solvers/ocean`, `daedala/solvers/swe`, `daedala/solvers/urbanfire`, `daedala/solvers/embers`, `daedala/solvers/particles`, `daedala/solvers/cables`, `daedala/solvers/crowd`, `daedala/solvers/boids`, `daedala/city`, `daedala/sound`.
-- **Page nodes:** `daedala/nodes/terrain`, `daedala/nodes/sky`, `daedala/nodes/forest`, `daedala/nodes/impostor`, `daedala/nodes/fire`, `daedala/nodes/plumes`, `daedala/nodes/vat`.
-- **Modules:** `daedala/kit` (the ships' hulls and the aircraft), `daedala/math/dmath` (the same transcendental functions in Node and in the page, so the city the checks plan is the city the page shows).
+- **Live in the page:** `daedala/solvers/tectonics`, `daedala/solvers/streampower`, `daedala/solvers/climate`, `daedala/solvers/hydrology`, `daedala/solvers/ecoscatter`, `daedala/solvers/ocean`, `daedala/solvers/swe`, `daedala/solvers/urbanfire`, `daedala/solvers/embers`, `daedala/solvers/particles`, `daedala/solvers/cables`, `daedala/solvers/crowd`, `daedala/solvers/boids`, `daedala/solvers/medium`, `daedala/city`, `daedala/sound`.
+- **Page nodes:** `daedala/nodes/terrain`, `daedala/nodes/sky`, `daedala/nodes/forest`, `daedala/nodes/impostor`, `daedala/nodes/fire`, `daedala/nodes/plumes`, `daedala/nodes/vat`, `daedala/nodes/ground`, `daedala/nodes/grass`, `daedala/nodes/water`.
+- **Modules:** `daedala/kit` (the ships' hulls and the aircraft), `daedala/math/dmath` (the same transcendental functions in Node and in the page, so the city the checks plan is the city the page shows), `daedala/perf` (the dynamic resolution that holds the frame rate).
 
 ## Pictures
 
@@ -97,7 +100,11 @@ In the page:
   building in any year, draw a tram or bus line and change a junction's control. Click a ship or an aircraft for its card.
 - Address options: `?go=tour|shape|explore` (straight in), `?year=`, `?tod=` (hours), `?overlay=`, `?flood` (start the
   storm), `?shot` (no overlay), `?cam=x,y,z,tx,ty,tz`, `?nobake` (make the default world live instead of loading it),
-  `?perf` (the cost of each part), `?scale=` (pixel ratio).
+  `?perf` (the cost of each part), `?scale=` (pixel ratio), `?dynres=0` (no dynamic resolution), `?fps=` (its target),
+  `?nograss`, `?nossr` (the rivers reflect the sky only).
+- Frame rate: the page draws at a smaller scale while frames run late and back up when there is room (`daedala/perf`,
+  60 fps, down to 0.6 scale); the depth buffer is reversed float, so the GPU skips shading what is hidden; the sun's
+  shadow map is redrawn every frame near the ground and every second or fourth frame from the air.
 - The default world is seed 67, share code `AUMAjJ5rmXMLjFIA`: its main river comes out of the hills and runs through
   the plain and the town to a sheltered bay.
 
@@ -107,6 +114,10 @@ Tools (most need `npx playwright install chromium` once, and the dev server runn
 - `tools/tour.mjs <prefix> [times]` and `tools/tourshots.mjs <dir>`: the tour, shot by shot.
 - `tools/views.mjs <prefix> [names]`: named views of the default world (`tools/viewlib.mjs`).
 - `tools/perf.mjs views|fly|tour`: the cost pass by pass at 1600 x 900.
+- `tools/lookshots.mjs <dir> [names]`: close views of the ground and the water (a field mid and close, the river from
+  its bank, a bridge and the air, the street, the city; the views are in `tools/lookshots-views.mjs`);
+  `tools/lookperf.mjs <out.json> name=url ...` and `tools/lookfps.mjs name=url ...`: builds side by side at those views,
+  their cost and the frame rate the page shows.
 - `tools/drawtest.mjs <dir>`: the drawing tools, Make this world and the share link, used as a person would.
 - `tools/worldpack.mjs [code] [out]` and `tools/preview.mjs [code] [out.png]`: a world headless, as a pack or a shaded
   relief map (run with `node --import ./tools/register.mjs`).

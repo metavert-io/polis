@@ -5,8 +5,9 @@
 //   createTerrain(renderer, { grid, sun... }) -> { mesh, U, buffers, setPack(pack), syncDeep(sp), update(camera), heightAt? }
 import * as THREE from 'three/webgpu';
 import { Fn, If, float, int, vec2, vec3, vec4, uniform, instancedArray, instanceIndex, attribute, positionLocal, positionWorld, cameraPosition,
-  clamp, max, min, mix, smoothstep, fract, floor, length, normalize, abs, select, sqrt, log, exp, pow, dot, cross, transformNormalToView, varying, texture, sin, cos } from 'three/tsl';
-import { noise2, fbm2 } from './noise.js';
+  clamp, max, min, mix, smoothstep, fract, floor, length, normalize, abs, select, sqrt, log, exp, pow, dot, cross, transformNormalToView, varying, texture, sin, cos, dFdx, dFdy, mat4 } from 'three/tsl';
+import { noise2, fbm2, fbm2d, fbm2dPart } from './noise.js';
+import { noiseTexture, noise4, untiled, untiledWith, heightBlend, aaStep, aaSquare, categoryWeights, smoothEdge } from 'daedala/nodes/ground';
 import { DETAIL_SEED } from '../world/detail.js';
 import { selectNodes, patchGeometry, createHeightBounds } from 'daedala/nodes/terrain';
 
@@ -70,6 +71,22 @@ export function createTerrain(renderer, { grid, textures, canopyLight = null }) 
   // (rising from nothing over the first 3 km past the edge: the region's own land, and lakes carried on past it, stay as
   // they are where they meet)
   const outerDetail = xz => { const o = outerAt(xz); return o.add(fbm2(xz.x.div(1400), xz.y.div(1400), 77, 5).mul(60).add(fbm2(xz.x.div(300), xz.y.div(300), 78, 3).mul(9)).mul(smoothstep(0, 60, o)).mul(smoothstep(0, 3000, outside(xz)))); };
+  // its slope (for the normal): the outer grid's within its cell, the noise's analytic (one evaluation each, not four)
+  const outerSlope = xz => {
+    const fx = xz.x.add(OS / 2).div(odx).sub(0.5), fz = xz.y.add(OS / 2).div(odx).sub(0.5), i = floor(fx), k = floor(fz), u = fx.sub(i), v = fz.sub(k);
+    const c = (a, b) => outerBuf.element(clamp(int(k.add(b)), 0, ON - 1).mul(ON).add(clamp(int(i.add(a)), 0, ON - 1)));
+    const c00 = c(0, 0), c10 = c(1, 0), c01 = c(0, 1), c11 = c(1, 1), o = mix(mix(c00, c10, u), mix(c01, c11, u), v);
+    const go = vec2(mix(c10.sub(c00), c11.sub(c01), v), mix(c01.sub(c00), c11.sub(c10), u)).div(odx);
+    const a = fbm2d(xz.x.div(1400), xz.y.div(1400), 77, 5), b = fbm2d(xz.x.div(300), xz.y.div(300), 78, 3);
+    return go.add(a.yz.mul(60 / 1400).add(b.yz.mul(9 / 300)).mul(smoothstep(0, 60, o)).mul(smoothstep(0, 3000, outside(xz))));
+  };
+  // the nearest river segment's water at a point: (distance from its bank, + outside; its water level; 1 if there is one)
+  const riverAt = xz => {
+    const f = gridF(xz), sid = cellSeg.element(cellOf(f.x.round(), f.y.round())), b = int(max(sid, 0)).mul(3);
+    const A = segBuf.element(b), B = segBuf.element(b.add(1));
+    const e = A.zw.sub(A.xy), t = clamp(dot(xz.sub(A.xy), e).div(max(dot(e, e), 1e-6)), 0, 1), d = length(xz.sub(A.xy).sub(e.mul(t)));
+    return vec3(d.sub(mix(B.z, B.w, t)), mix(B.x, B.y, t), select(sid.greaterThanEqual(0).and(U.mode.greaterThan(0.5)), float(1), float(0)));
+  };
   const carveAt = (xz, h) => {
     const f = gridF(xz), sid = cellSeg.element(cellOf(f.x.round(), f.y.round())), b = int(max(sid, 0)).mul(3);
     const A = segBuf.element(b), B = segBuf.element(b.add(1)), C = segBuf.element(b.add(2));
@@ -145,179 +162,277 @@ export function createTerrain(renderer, { grid, textures, canopyLight = null }) 
   const skirt = g.z.mul(size.mul(0.03).add(2));
   const vXZ = varying(xz, 'vXZ');
   const vH = varying(hFinal, 'vH');
+  // (the river's bank and level for the fragment: wet banks, the bed under the water)
+  const vRiver = varying(riverAt(xz), 'vRiver');
 
   const mat = new THREE.MeshStandardNodeMaterial({ roughness: 0.9, metalness: 0 });
   mat.positionNode = vec3(xz.x, hFinal.sub(skirt), xz.y);
 
   // ---- fragment
-  const tex = textures;   // { rock, scree, grass, forest, sand, soil, gravel, snow }: { color, normal, orm }
-  const near3or8 = b => select(b.round().equal(3).or(b.round().equal(8)).or(b.round().equal(9)), float(1), float(0));
+  const tex = textures;   // array textures, a layer a material: { color, normal, avg: { name: Color }, layer: { name: index } }
+  // the photo-scanned materials as the shader blends them: their mean colours (tinted as the land wants them) give the
+  // colour from afar; near, their textures, sampled so their tiles never show, give the detail as a ratio to that mean
+  const MATS = ['grass', 'forest', 'rock', 'scree', 'sand', 'soil', 'gravel', 'snow'];
+  const TINT = { grass: [0.85, 1.0, 0.7], forest: [0.85, 0.85, 0.85], rock: [0.82, 0.84, 0.86], sand: [1.08, 1.02, 0.9], snow: [1.05, 1.05, 1.05] };
+  // (metres a tile near the camera; the far scale is six times that)
+  const TILE = { grass: 1.7, forest: 2.4, rock: 5, scree: 3.5, sand: 2.5, soil: 2.6, gravel: 1.6, snow: 3 };
+  const AV = Object.fromEntries(MATS.map(k => { const t = TINT[k] ?? [1, 1, 1], a = tex.avg[k]; return [k, vec3(a.r * t[0], a.g * t[1], a.b * t[2])]; }));
+  const NT = noiseTexture({ size: 256, cells: 32, seed: 23 });
+  const lum = c => dot(c, vec3(0.2126, 0.7152, 0.0722));
+  // the fine detail's slope (world/detail.js's noise, its gradient analytic: one evaluation, not four)
+  // (the fine octaves only within a kilometre: beyond, their slopes are finer than a pixel and only cost)
+  const detailGrad = (xz, sf, camD) => {
+    const amp = float(0.35).add(smoothstep(0.12, 0.8, sf.x).mul(5.5)).mul(float(1).sub(smoothstep(0.3, 2.5, sf.y).mul(0.85))).mul(float(1).sub(sf.z)).mul(U.detail).mul(U.mode);
+    const g = fbm2dPart(xz.x.div(170), xz.y.div(170), DETAIL_SEED, 0, 3, 5).yz.div(170).toVar();
+    If(camD.lessThan(1100), () => {
+      const fine = fbm2dPart(xz.x.div(170), xz.y.div(170), DETAIL_SEED, 3, 5, 5).yz.div(170).add(fbm2d(xz.x.div(23), xz.y.div(23), DETAIL_SEED + 9, 2).yz.mul(0.18 / 23));
+      g.addAssign(fine.mul(smoothstep(1100, 700, camD)));
+    });
+    return g.mul(amp);
+  };
   // the ground's normal, once per pixel for both the colours and the lighting: the grid's; beyond the region the far land's
   // own (the region's grid would be stretched from its edge); within a few kilometres the fine detail's, from the same
   // noise the vertices carry (each only where it counts)
   const groundNormal = Fn(() => {
     const p = vXZ, camD = length(positionWorld.sub(cameraPosition)), ob = beyond(p), n = normalize(bilinear(nrm, p).xyz).toVar();
     If(ob.greaterThan(0.001), () => {
-      const eo = float(90), nOut = normalize(vec3(outerDetail(p.sub(vec2(eo, 0))).sub(outerDetail(p.add(vec2(eo, 0)))), eo.mul(2), outerDetail(p.sub(vec2(0, eo))).sub(outerDetail(p.add(vec2(0, eo))))));
+      const g = outerSlope(p), nOut = normalize(vec3(g.x.negate(), 1, g.y.negate()));
       n.assign(normalize(mix(n, nOut, ob)));
     });
     If(camD.lessThan(3200).and(ob.lessThan(0.999)), () => {
-      const sf = bilinear(surf, p), e = float(1.5).add(camD.mul(0.002));
-      const dh = vec2(detailAt(p.add(vec2(e, 0)), sf).sub(detailAt(p.sub(vec2(e, 0)), sf)), detailAt(p.add(vec2(0, e)), sf).sub(detailAt(p.sub(vec2(0, e)), sf))).div(e.mul(2));
+      const dh = detailGrad(p, bilinear(surf, p), camD);
       n.assign(normalize(n.add(vec3(dh.x.negate(), 0, dh.y.negate()).mul(smoothstep(3200, 1200, camD)).mul(float(1).sub(ob)))));
     });
     return n;
   });
   const gN = groundNormal();
-  // the tree cover as drawn: the pack's, none where the city's land cover clears the wild trees (fields, pasture, yards,
-  // squares, built land, streets: what the vegetation leaves out too)
-  const clearedAt = xz => { const c = coverAt(xz).round(); return select(c.equal(1).or(c.equal(2)).or(c.equal(4)).or(c.equal(6)).or(c.equal(7)).or(c.equal(8)), float(1), float(0)); };
-  const shade = Fn(() => {
-    const p = vXZ, h = vH, sf0 = bilinear(surf, p), sf = vec4(sf0.xyz, sf0.w.mul(float(1).sub(clearedAt(p)))), cl = bilinear(cls, p), nb = bilinear(nrm, p);
+  // the city's land cover, smooth: each class's share of the four 10 m cells round the point (codes 1 field, 2 pasture,
+  // 3 garden, 4 yard, 5 park, 6 square, 7 built, 8 street)
+  const coverCode = (i, k) => coverBuf.element(clamp(int(k), 0, CV.nz.sub(1)).mul(CV.nx).add(clamp(int(i), 0, CV.nx.sub(1))));
+  const coverInside = xz => { const f = xz.sub(vec2(CV.ox, CV.oz)).div(CV.dx); return select(CV.on.greaterThan(0.5).and(f.x.greaterThan(1)).and(f.y.greaterThan(1)).and(f.x.lessThan(float(CV.nx).sub(1))).and(f.y.lessThan(float(CV.nz).sub(1))), float(1), float(0)); };
+  // (streets and buildings are drawn over the ground: a thin lane or a house rasterised on the 10 m grid would punch a
+  // stair-stepped hole in the field or garden round it, so the surfaces' shares are taken among the cells that are not
+  // street or building)
+  const coverShares = xz => {
+    const w = categoryWeights(coverCode, xz.sub(vec2(CV.ox, CV.oz)).div(CV.dx).sub(0.5), { farm: [1, 2], pasture: [2], garden: [3], yard: [4], lawn: [3, 5], cleared: [1, 2, 4, 6, 7, 8], over: [7, 8] });
+    const open = max(float(1).sub(w.over), 0.25);
+    return { farm: w.farm.div(open), pasture: w.pasture.div(open), garden: w.garden.div(open), yard: w.yard.div(open), lawn: w.lawn.div(open), cleared: w.cleared };
+  };
+  // a material's colour near the camera: its texture at two scales (untiled), tinted as its mean is; and its normal map
+  const sampleMat = (k, i, p, dpx, dpy, nearK) => {
+    const T = TILE[k], t = TINT[k] ?? [1, 1, 1], layer = tex.layer[k];
+    const far = untiled(tex.color, p.div(T * 6), { grad: [dpx.div(T * 6), dpy.div(T * 6)], seed: i + 1, layer }).color.rgb;
+    const col = far.toVar(), nt = vec3(0, 0, 1).toVar();
+    If(nearK.greaterThan(0.001), () => {
+      const near = untiled(tex.color, p.div(T), { grad: [dpx.div(T), dpy.div(T)], seed: i + 11, layer });
+      col.assign(mix(far, near.color.rgb, nearK));
+      nt.assign(mix(vec3(0, 0, 1), untiledWith(tex.normal, near).xyz.mul(2).sub(1), nearK));
+    });
+    return [col.mul(vec3(...t)), nt];
+  };
+  const surface = Fn(() => {
+    const p = vXZ, h = vH, sf0 = bilinear(surf, p), cl = bilinear(cls, p), nb = bilinear(nrm, p), ov = bilinear(ovl, p);
     const camD = length(positionWorld.sub(cameraPosition));
+    const dpx = dFdx(p), dpy = dFdy(p), foot = max(length(dpx), length(dpy)).max(1e-3);
+    // the shading's noise: four channels at each of six sizes, one texture sample each (in uniform flow: the texture's mips
+    // fade each noise to its mean where it would be finer than a pixel, so nothing shimmers from afar)
+    const nA = noise4(NT, p, 3.5), nB = noise4(NT, p.add(vec2(517, 211)), 11), nC = noise4(NT, p.add(vec2(-1300, 770)), 40);
+    const nD = noise4(NT, p.add(vec2(2900, -4100)), 140), nE = noise4(NT, p.add(vec2(-7700, 3300)), 800), nF = noise4(NT, p.add(vec2(13000, 9000)), 3000);
+    // the city's cover: shares sampled a few metres off by noise (so edges run like hedges and garden walls, not along the
+    // 10 m grid), each cut at its wobbling half-way line, antialiased over the pixel
+    const inCover = coverInside(p), cs = coverShares(p.add(nA.zw.mul(1.4)).add(nB.xy.mul(2.2))), wob = nA.x.mul(0.12);
+    const edge = k => smoothEdge(cs[k].mul(inCover), wob);
+    const isFarm = edge('farm'), isPasture = edge('pasture'), isGarden = edge('garden'), isYard = edge('yard'), isLawn = edge('lawn'), cleared = edge('cleared');
+    const sf = vec4(sf0.xyz, sf0.w.mul(float(1).sub(cleared)));
     const N0 = gN;
     const slope = sqrt(max(float(1).sub(N0.y.mul(N0.y)), 0)).div(max(N0.y, 0.05));
-    const alt = h.sub(U.sea);
-    // ---- the palette (seen from afar) and the photo-scanned materials (near): blended by weights
-    const uvA = p.div(7.0), uvB = p.div(41.0);
-    // (the photo-scanned colour near; far off, its mean, so the far land samples nothing: the same colour either way)
-    const far = smoothstep(1800, 2600, camD);
-    const sampleSet = (set) => { const c = vec3(set.avg.r, set.avg.g, set.avg.b).toVar(); If(far.lessThan(0.999), () => { c.assign(mix(mix(texture(set.color, uvA).rgb, texture(set.color, uvB).rgb, 0.45), c, far)); }); return c; };
-    const rockC = sampleSet(tex.rock).mul(vec3(0.82, 0.84, 0.86)), screeC = sampleSet(tex.scree), grassC = sampleSet(tex.grass).mul(vec3(0.85, 1.0, 0.7)), forestC = sampleSet(tex.forest).mul(0.85);
-    const sandC = sampleSet(tex.sand).mul(vec3(1.08, 1.02, 0.9)), soilC = sampleSet(tex.soil), gravelC = sampleSet(tex.gravel), snowC = sampleSet(tex.snow).mul(1.05);
-    const col = vec3(0).toVar(), wsum = float(0).toVar();
-    const add = (c, w) => { col.addAssign(c.mul(w)); wsum.addAssign(w); };
-    const steep = smoothstep(0.55, 1.05, slope);
+    const alt = h.sub(U.sea), steep = smoothstep(0.55, 1.05, slope);
+    // what each pixel is made of (weights of the eight materials: W0 grass, forest, rock, scree; W1 sand, soil, gravel, snow)
+    // and its colour from afar; both follow every rule below together
+    const c0 = vec3(0).toVar(), W0 = vec4(0).toVar(), W1 = vec4(0).toVar();
+    const avgOf = (w0, w1) => AV.grass.mul(w0.x).add(AV.forest.mul(w0.y)).add(AV.rock.mul(w0.z)).add(AV.scree.mul(w0.w)).add(AV.sand.mul(w1.x)).add(AV.soil.mul(w1.y)).add(AV.gravel.mul(w1.z)).add(AV.snow.mul(w1.w));
+    const toward = (colour, w0, w1, k) => { c0.assign(mix(c0, colour, k)); W0.assign(mix(W0, w0, k)); W1.assign(mix(W1, w1, k)); };
+    // (biome shares: meadows, heath, open country, land that could be farmed)
+    const bMeadow = float(0).toVar(), bHeath = float(0).toVar(), bOpen = float(0).toVar(), bFarmable = float(0).toVar();
     If(U.mode.lessThan(0.5), () => {
-      // deep time: bare ground (sediment ochre, rock grey), the drainage (rivers forming), lakes and ice
-      // (the land as it would look then: woods and meadows low down, thinning with height to scree, rock where steep)
+      // deep time: bare ground (sediment ochre, rock grey), the land as it would look then: woods and meadows low down,
+      // thinning with height to scree, rock where steep
       const sed = smoothstep(0.3, 3.0, sf.y), hi = smoothstep(500, 1400, alt);
-      add(mix(mix(grassC.mul(0.75), vec3(0.09, 0.14, 0.07), 0.55), mix(screeC, vec3(0.46, 0.42, 0.36), 0.4), hi), float(1));
-      add(mix(grassC, sandC, 0.25), sed.mul(0.8).mul(float(1).sub(hi)));
-      add(rockC.mul(0.9), steep.mul(1.8));
+      const ws = sed.mul(0.8).mul(float(1).sub(hi)), wr = steep.mul(1.8);
+      c0.assign(mix(mix(AV.grass.mul(0.75), vec3(0.09, 0.14, 0.07), 0.55), mix(AV.scree, vec3(0.46, 0.42, 0.36), 0.4), hi).add(mix(AV.grass, AV.sand, 0.25).mul(ws)).add(AV.rock.mul(0.9).mul(wr)).div(ws.add(wr).add(1)));
+      W0.assign(vec4(1, 0, 0, 0));
     }).Else(() => {
-      // biomes are categories: each of the four cells round the pixel gives its own colour, and the colours are blended
-      // (blending the codes would pass through the biomes numbered in between)
-      const f = gridF(p), i0 = floor(f.x), k0 = floor(f.y), u = f.x.sub(i0), v = f.y.sub(k0), veg = sf.w;
-      const palette = (b) => {
-        const is = (c) => select(b.equal(c), float(1), float(0));
-        return sandC.mul(is(1)).add(mix(grassC, soilC, 0.35).mul(vec3(0.85, 0.9, 0.75)).mul(is(2))).add(grassC.mul(is(3).add(is(9))))
-          .add(mix(grassC, forestC, veg).mul(is(4).add(is(5)).add(is(6)).add(is(7)))).add(mix(grassC, screeC, 0.3).mul(vec3(0.95, 0.9, 0.8)).mul(is(8)))
-          .add(mix(grassC, screeC, 0.5).mul(is(10))).add(screeC.mul(is(11))).add(snowC.mul(is(12))).add(gravelC.mul(is(0)));
+      // biomes are categories: each of the four cells round the pixel gives its own colour and materials, and they are
+      // blended (blending the codes would pass through the biomes numbered in between); the lookup wanders a few metres by
+      // noise, so a biome's edge runs as such edges do and not along the 20 m grid
+      const pw = p.add(nB.zw.mul(6)).add(nC.xy.mul(9)), f = gridF(pw), i0 = floor(f.x), k0 = floor(f.y), u = f.x.sub(i0), v = f.y.sub(k0), veg = sf.w;
+      const corner = (a, b, wt) => {
+        const c = cls.element(cellOf(i0.add(a), k0.add(b))).x.round(), is = q => select(c.equal(q), float(1), float(0));
+        const woods = is(4).add(is(5)).add(is(6)).add(is(7));
+        const w0 = vec4(is(3).add(is(9)).add(woods.mul(float(1).sub(veg))).add(is(2).mul(0.65)).add(is(8).mul(0.7)).add(is(10).mul(0.5)), woods.mul(veg), 0, is(8).mul(0.3).add(is(10).mul(0.5)).add(is(11)));
+        const w1 = vec4(is(1), is(2).mul(0.35), is(0), is(12));
+        const tint = mix(vec3(1), vec3(0.85, 0.9, 0.75), is(2)).mul(mix(vec3(1), vec3(0.95, 0.9, 0.8), is(8)));
+        c0.addAssign(avgOf(w0, w1).mul(tint).mul(wt)); W0.addAssign(w0.mul(wt)); W1.addAssign(w1.mul(wt));
+        bMeadow.addAssign(is(3).mul(wt)); bHeath.addAssign(is(8).mul(wt)); bOpen.addAssign(is(3).add(is(8)).add(is(9)).mul(wt));
+        bFarmable.addAssign(is(3).add(is(4)).add(is(5)).add(is(9)).add(is(2)).mul(wt));
       };
-      const at = (a, b) => palette(cls.element(cellOf(i0.add(a), k0.add(b))).x.round());
-      add(mix(mix(at(0, 0), at(1, 0), u), mix(at(0, 1), at(1, 1), u), v), float(1));
-      add(gravelC, smoothstep(2.6, 3, cl.y).mul(2));
-      add(rockC, steep.mul(2.0).mul(smoothstep(11.5, 11.0, cl.x)));
+      corner(0, 0, float(1).sub(u).mul(float(1).sub(v))); corner(1, 0, u.mul(float(1).sub(v))); corner(0, 1, float(1).sub(u).mul(v)); corner(1, 1, u.mul(v));
+      // river gravel, and rock where it is steep (blended as weights, as before)
+      const wg = smoothstep(2.6, 3, cl.y).mul(2), wr = steep.mul(2.0).mul(smoothstep(11.5, 11.0, cl.x)), tot = float(1).add(wg).add(wr);
+      c0.assign(c0.add(AV.gravel.mul(wg)).add(AV.rock.mul(wr)).div(tot));
+      W0.assign(W0.add(vec4(0, 0, wr, 0)).div(tot)); W1.assign(W1.add(vec4(0, 0, wg, 0)).div(tot));
     });
-    const c0 = col.div(max(wsum, 1e-3)).toVar();
     // the land's own variety, seen from afar: drier and greener patches, darker damp hollows, sunburnt south slopes
     If(U.mode.greaterThan(0.5), () => {
-      const big = fbm2(p.x.div(900), p.y.div(900), 31, 3), mid = noise2(p.x.div(140), p.y.div(140), 32);
-      const dry = smoothstep(-0.2, 0.5, big.add(mid.mul(0.3))).mul(smoothstep(1800, 700, ovl.element(cellOf(gridF(p).x.round(), gridF(p).y.round())).x.mul(3000)));
+      const big = nE.x.add(nF.x.mul(0.5)).mul(0.8), mid = nD.x;
+      const dry = smoothstep(-0.2, 0.5, big.add(mid.mul(0.3))).mul(smoothstep(1800, 700, ov.x.mul(3000)));
       c0.assign(c0.mul(mix(vec3(1), vec3(1.18, 1.08, 0.78), dry.mul(0.55))).mul(mid.mul(0.12).add(0.97)));
       c0.assign(c0.mul(mix(float(1), float(0.82), smoothstep(0.02, 0.12, nb.w.mul(dx)))));
       // aspect: south-facing slopes (+z) drier and paler, north-facing greener and darker
       c0.assign(c0.mul(mix(vec3(0.92, 0.96, 0.9), vec3(1.08, 1.03, 0.88), smoothstep(-0.25, 0.25, N0.z.div(max(slope, 0.05)).mul(smoothstep(0.03, 0.2, slope))))));
       // steep grass breaks open into rock and scree in patches
-      c0.assign(mix(c0, mix(rockC, screeC, 0.5), smoothstep(0.45, 0.75, slope.add(noise2(p.x.div(35), p.y.div(35), 33).mul(0.25))).mul(smoothstep(11.5, 10.5, cl.x)).mul(0.8)));
+      toward(mix(AV.rock, AV.scree, 0.5), vec4(0, 0, 0.5, 0.5), vec4(0), smoothstep(0.45, 0.75, slope.add(nC.y.mul(0.25))).mul(smoothstep(11.5, 10.5, cl.x)).mul(0.8));
       // open country from the air: meadows (hay and pasture in patches), heath in its purples and browns, and scrub (dark
       // olive bushes over grassland and heath)
-      const bc = cl.x.round(), big2 = noise2(p.x.div(700), p.y.div(700), 44);
-      c0.assign(mix(c0, mix(vec3(0.27, 0.4, 0.14), vec3(0.55, 0.5, 0.27), smoothstep(-0.1, 0.5, big2)), select(bc.equal(3), float(0.35), float(0)).mul(smoothstep(0.35, 0.05, sf.w))));
-      c0.assign(mix(c0, mix(vec3(0.3, 0.22, 0.24), vec3(0.38, 0.3, 0.18), smoothstep(-0.3, 0.3, big2)), select(bc.equal(8), float(0.45), float(0))));
-      const scrub = smoothstep(0.35, 0.6, noise2(p.x.div(18), p.y.div(18), 34).add(noise2(p.x.div(160), p.y.div(160), 35).mul(0.5))).mul(near3or8(cl.x));
-      c0.assign(mix(c0, vec3(0.09, 0.12, 0.06), scrub.mul(0.6)));
+      const big2 = nE.y;
+      c0.assign(mix(c0, mix(vec3(0.27, 0.4, 0.14), vec3(0.55, 0.5, 0.27), smoothstep(-0.1, 0.5, big2)), bMeadow.mul(0.35).mul(smoothstep(0.35, 0.05, sf.w))));
+      toward(mix(vec3(0.3, 0.22, 0.24), vec3(0.38, 0.3, 0.18), smoothstep(-0.3, 0.3, big2)), vec4(0.55, 0, 0, 0.15), vec4(0, 0.3, 0, 0), bHeath.mul(0.45));
+      const scrub = smoothstep(0.35, 0.6, nB.y.add(nD.y.mul(0.5))).mul(bOpen);
+      toward(vec3(0.09, 0.12, 0.06), vec4(0.4, 0.6, 0, 0), vec4(0), scrub.mul(0.6));
       // farmland: where the city says it farms (its land cover), else the fertile, flat, open lowland round
       // the town (its hinterland, out to three and a half times its radius, the best soil first), never in woods or on
       // the town's own ground: fields of different crops and states (a warped, turned grid of plots), hedgerows between
       // them with a tree here and there
-      const fert = ovl.element(cellOf(gridF(p).x.round(), gridF(p).y.round())).w, code = coverAt(p).round();
+      const fert = ov.w;
       const td = length(p.sub(U.town.xy)), hinter = smoothstep(U.town.z.mul(3.5), U.town.z.mul(1.2), td).mul(smoothstep(0.3, 0.55, fert.add(smoothstep(U.town.z.mul(2), U.town.z, td).mul(0.25))));
       // (where the city gives its cover, it decides: its fields and pasture are farmland, the rest is not)
-      const farm = select(CV.on.greaterThan(0.5).and(length(p.sub(vec2(CV.ox, CV.oz).add(vec2(float(CV.nx), float(CV.nz)).mul(CV.dx).mul(0.5)))).lessThan(float(CV.nx).mul(CV.dx).mul(0.48))), select(code.equal(1).or(code.equal(2)), float(1), float(0)), hinter).mul(smoothstep(0.12, 0.05, slope)).mul(smoothstep(260, 120, alt))
-        .mul(select(code.equal(1).or(code.equal(2)), float(1), smoothstep(0.45, 0.2, sf.w))).mul(select(bc.equal(3).or(bc.equal(4)).or(bc.equal(5)).or(bc.equal(9)).or(bc.equal(2)).or(code.equal(1)).or(code.equal(2)), float(1), float(0))).mul(float(1).sub(smoothstep(0.6, 0.8, editAt(p).y)));
+      const covered = CV.on.greaterThan(0.5).and(length(p.sub(vec2(CV.ox, CV.oz).add(vec2(float(CV.nx), float(CV.nz)).mul(CV.dx).mul(0.5)))).lessThan(float(CV.nx).mul(CV.dx).mul(0.48)));
+      const farm = select(covered, isFarm, hinter).mul(smoothstep(0.12, 0.05, slope)).mul(smoothstep(260, 120, alt))
+        .mul(max(isFarm, smoothstep(0.45, 0.2, sf.w))).mul(max(bFarmable, isFarm)).mul(float(1).sub(smoothstep(0.6, 0.8, editAt(p).y)));
       If(farm.greaterThan(0.01), () => {
-        const ang = noise2(p.x.div(3000), p.y.div(3000), 36).mul(1.2), ca = cos(ang), sa = sin(ang);
-        const w = vec2(noise2(p.x.div(400), p.y.div(400), 37), noise2(p.x.div(400).add(5), p.y.div(400), 38)).mul(40);
+        const ang = nF.y.mul(1.2), ca = cos(ang), sa = sin(ang), w = nE.zw.mul(40);
         const qx = p.x.mul(ca).sub(p.y.mul(sa)).add(w.x), qz = p.x.mul(sa).add(p.y.mul(ca)).add(w.y);
         const cx = floor(qx.div(190)), cz = floor(qz.div(120)), fx = qx.div(190).sub(cx), fz = qz.div(120).sub(cz);
         const crop = fract(sin(cx.mul(12.9898).add(cz.mul(78.233))).mul(43758.5453));
         // pasture, wheat, barley, ploughed, young crops, rapeseed, hay and stubble (pasture where the city says pasture)
-        const pick = select(code.equal(2), float(0.1), crop);
+        const pick = mix(crop, float(0.1), isPasture);
         const fieldC = select(pick.lessThan(0.22), vec3(0.2, 0.36, 0.11), select(pick.lessThan(0.38), vec3(0.62, 0.53, 0.25), select(pick.lessThan(0.5), vec3(0.7, 0.64, 0.4), select(pick.lessThan(0.62), vec3(0.33, 0.24, 0.15),
           select(pick.lessThan(0.8), vec3(0.33, 0.46, 0.16), select(pick.lessThan(0.86), vec3(0.74, 0.68, 0.18), vec3(0.55, 0.5, 0.3)))))));
-        // rows in the crop, close up; a field's own unevenness from the air
-        const rows = sin(qx.mul(2.2)).mul(0.5).add(0.5).mul(0.12).mul(smoothstep(400, 60, camD)), patchy = noise2(qx.div(60), qz.div(60), 45).mul(0.08).add(1);
-        const edge = min(min(fx, float(1).sub(fx)).mul(190), min(fz, float(1).sub(fz)).mul(120));
-        const hedge = smoothstep(4.5, 2.0, edge).mul(smoothstep(-0.3, 0.1, noise2(qx.div(25), qz.div(25), 39)));
-        const tree = smoothstep(9, 4, edge).mul(smoothstep(0.62, 0.72, noise2(qx.div(11), qz.div(11), 46)));
-        const fcol = mix(mix(fieldC.mul(float(0.9).add(rows)).mul(patchy), vec3(0.06, 0.1, 0.04), hedge), vec3(0.05, 0.085, 0.035), tree);
-        c0.assign(mix(c0, fcol, farm.mul(0.92)));
+        const ploughed = select(pick.greaterThanEqual(0.5).and(pick.lessThan(0.62)), float(1), float(0));
+        // rows in the crop, close up (each row a square wave, filtered to its share where a pixel holds several); a field's
+        // own unevenness from the air
+        const rows = aaSquare(qx.div(2.86), 0.45, foot.div(2.86)).sub(0.45).mul(0.16).mul(smoothstep(0.45, 0.12, foot)), patchy = nC.z.mul(0.08).add(1);
+        // the hedges between plots and the odd tree in them: bands by distance to the plot's edge, filtered over the pixel
+        // (a hedge thinner than a pixel is its share of the pixel, never a crawling line)
+        // (a hedge 1.5 to 2.5 m each side of the boundary, broken now and then; a hedgerow tree's crown here and there, from
+        // the air only: close up the trees themselves would have to stand there)
+        const edgeD = min(min(fx, float(1).sub(fx)).mul(190), min(fz, float(1).sub(fz)).mul(120)), fw = max(foot, 0.25);
+        const hedge = float(1).sub(aaStep(nC.y.mul(0.4).add(1.6), edgeD, fw)).mul(smoothstep(-0.8, -0.6, nC.w)).mul(0.8);
+        const tree = float(1).sub(aaStep(5.0, edgeD, fw)).mul(smoothstep(0.62, 0.72, nB.z.mul(0.5).add(0.5))).mul(smoothstep(700, 1400, camD));
+        const fcol = mix(mix(fieldC.mul(float(0.9).add(rows)).mul(patchy), vec3(0.09, 0.14, 0.05).mul(nA.z.mul(0.25).add(1)), hedge), vec3(0.05, 0.085, 0.035), tree);
+        const fw0 = mix(vec4(float(1).sub(ploughed), 0, 0, 0), vec4(0.3, 0.7, 0, 0), max(hedge, tree)), fw1 = vec4(0, ploughed.mul(float(1).sub(max(hedge, tree))), 0, 0);
+        toward(fcol, fw0, fw1, farm.mul(0.92));
       });
       // the city's gardens and parks (lawns, beds, a darker hedge here and there), its yards (beaten earth and gravel)
-      const lawn = vec3(0.2, 0.34, 0.11).mul(noise2(p.x.div(30), p.y.div(30), 47).mul(0.1).add(1)), bed = mix(lawn, vec3(0.3, 0.24, 0.15), smoothstep(0.3, 0.6, noise2(p.x.div(6), p.y.div(6), 48)));
-      c0.assign(mix(c0, select(code.equal(3), bed, lawn), select(code.equal(3).or(code.equal(5)), float(0.75), float(0))));
-      c0.assign(mix(c0, mix(soilC, gravelC, 0.5).mul(0.85), select(code.equal(4), float(0.6), float(0))));
+      const lawn = vec3(0.2, 0.34, 0.11).mul(nC.w.mul(0.1).add(1)), bedK = smoothstep(0.3, 0.6, nA.y).mul(isGarden);
+      toward(mix(lawn, vec3(0.3, 0.24, 0.15), bedK), vec4(float(1).sub(bedK), 0, 0, 0), vec4(0, bedK, 0, 0), isLawn.mul(0.75));
+      toward(mix(AV.soil, AV.gravel, 0.5).mul(0.85), vec4(0), vec4(0, 0.5, 0.5, 0), isYard.mul(0.6));
     });
     // beyond the region: grass and woods by noise, rock where steep
     const out = beyond(p);
     If(out.greaterThan(0.001), () => {
       // (woods by noise far off; near the edge, the region's own tree cover at its edge carried on, so the far land does
       // not show as a lighter rectangle)
-      const edgeVeg = bilinear(surf, p).w, near = smoothstep(7000, 500, outside(p)).mul(U.mode);
-      const woods = mix(smoothstep(-0.25, 0.35, fbm2(p.x.div(2600), p.y.div(2600), 91, 4)), clamp(edgeVeg.mul(1.1).add(fbm2(p.x.div(1800), p.y.div(1800), 92, 3).mul(0.3)), 0, 1), near);
-      const oc = mix(mix(grassC.mul(0.85), vec3(0.07, 0.115, 0.055), woods.mul(0.85)), rockC, steep);
+      const edgeVeg = sf0.w, nearE = smoothstep(7000, 500, outside(p)).mul(U.mode);
+      const woods = mix(smoothstep(-0.25, 0.35, nF.w.mul(0.7).add(nE.w.mul(0.3))), clamp(edgeVeg.mul(1.1).add(nF.z.mul(0.3)), 0, 1), nearE);
+      const oc = mix(mix(AV.grass.mul(0.85), vec3(0.07, 0.115, 0.055), woods.mul(0.85)), AV.rock, steep);
       const ocd = select(U.mode.lessThan(0.5), mix(oc, vec3(0.09, 0.14, 0.07), 0.45), oc);
-      c0.assign(mix(c0, mix(ocd, sandC, smoothstep(6, 1, h)), out));
+      toward(mix(ocd, AV.sand, smoothstep(6, 1, h)), vec4(float(1).sub(steep), 0, steep, 0), vec4(0), out);
     });
     // snow on the cold heights (from the temperature: the snowline), less on steep faces
-    If(U.mode.greaterThan(0.5), () => { c0.assign(mix(c0, snowC, smoothstep(-2, -6, ovl.element(cellOf(gridF(p).x.round(), gridF(p).y.round())).y).mul(float(1).sub(steep.mul(0.7))))); });
+    If(U.mode.greaterThan(0.5), () => { toward(AV.snow, vec4(0), vec4(0, 0, 0, 1), smoothstep(-2, -6, ov.y).mul(float(1).sub(steep.mul(0.7)))); });
     // forest from afar: a darker, rougher canopy colour by the tree cover
     If(U.mode.greaterThan(0.5), () => {
       const canopy = sf.w.mul(smoothstep(220, 700, camD));
-      const crowns = noise2(p.x.div(7), p.y.div(7), 17).mul(0.5).add(0.5).mul(0.5).add(noise2(p.x.div(60), p.y.div(60), 18).mul(0.25).add(0.5));
+      const crowns = nA.w.mul(0.5).add(0.5).mul(0.5).add(nC.x.mul(0.25).add(0.5));
       const conifer = smoothstep(5.5, 6.5, cl.x).mul(smoothstep(7.5, 6.5, cl.x));
       c0.assign(mix(c0, mix(vec3(0.07, 0.12, 0.05), vec3(0.05, 0.09, 0.06), conifer).mul(crowns.mul(0.6).add(0.7)), canopy.mul(0.85)));
     });
+    // water's edges: the river's bed under its water (silt and gravel, dark), the banks wet for a little above the water,
+    // the sea's shore wet below the swash line (darker, glossier)
+    const wet = float(0).toVar();
+    If(U.mode.greaterThan(0.5), () => {
+      const off = vRiver.x, y = vRiver.y, has = vRiver.z.greaterThan(0.5);
+      const bed = smoothstep(1.5, -1, off).mul(select(has, float(1), float(0))).mul(smoothstep(0.05, -0.15, h.sub(y)));
+      toward(mix(AV.soil, AV.gravel, 0.45).mul(0.55), vec4(0), vec4(0, 0.55, 0.45, 0), bed.mul(0.85));
+      const bank = smoothstep(0.9, 0.05, h.sub(y)).mul(smoothstep(16, 3, off)).mul(select(has, float(1), float(0)));
+      const shore = smoothstep(1.3, 0.15, alt).mul(smoothstep(-3, -0.2, alt)).mul(float(1).sub(out));
+      wet.assign(max(max(bank, bed), shore.mul(nC.z.mul(0.25).add(0.85))).clamp(0, 1));
+    });
+    // ---- near: the materials' textures, only those present (each through untiled(): no tile shows; two scales, the fine
+    //      one and the normal maps close up), blended by their own relief (grass between stones, earth in the cracks)
+    const detailK = smoothstep(2600, 1700, camD).mul(U.mode), nearK = smoothstep(150, 45, camD);
+    const albedo = c0.toVar(), tn = vec3(0, 0, 1).toVar();
+    If(detailK.greaterThan(0.001), () => {
+      const ws = [W0.x, W0.y, W0.z, W0.w, W1.x, W1.y, W1.z, W1.w];
+      const cols = [], nts = [];
+      MATS.forEach((k, i) => {
+        const c = AV[k].toVar(), n = vec3(0, 0, 1).toVar();
+        If(ws[i].greaterThan(0.015), () => { const [sc, sn] = sampleMat(k, i, p, dpx, dpy, nearK); c.assign(sc); n.assign(sn); });
+        cols.push(c); nts.push(n);
+      });
+      // (each material's relief from its own picture: brighter grains stand proud)
+      const hb = heightBlend(ws.map((w, i) => ({ weight: w, height: lum(cols[i]).div(max(lum(AV[MATS[i]]), 1e-3)).mul(0.35) })), { depth: 0.12 });
+      let mixS = vec3(0), avgMix = vec3(0), nMix = vec3(0);
+      for (let i = 0; i < 8; i++) { mixS = mixS.add(cols[i].mul(hb[i])); avgMix = avgMix.add(AV[MATS[i]].mul(ws[i])); nMix = nMix.add(nts[i].mul(hb[i])); }
+      const wsum = W0.dot(vec4(1)).add(W1.dot(vec4(1)));
+      avgMix = avgMix.div(max(wsum, 1e-3));
+      const rgb = mixS.div(max(avgMix, vec3(1e-3))), l = lum(mixS).div(max(lum(avgMix), 1e-3));
+      const ratio = clamp(mix(vec3(l), rgb, 0.5), 0.2, 2.6);
+      albedo.assign(c0.mul(mix(vec3(1), ratio, detailK)));
+      tn.assign(normalize(nMix));
+    });
+    // wet ground: darker and glossier
+    albedo.assign(albedo.mul(mix(float(1), float(0.55), wet)));
     // deep time: rivers as they form (drainage), lakes, ice
     If(U.mode.lessThan(0.5), () => {
       const A = cl.x, river = smoothstep(6.3, 7.4, A).mul(U.riverShow);
-      c0.assign(mix(c0, vec3(0.08, 0.2, 0.32), river.mul(0.85)));
-      c0.assign(mix(c0, vec3(0.1, 0.22, 0.3), smoothstep(0.2, 2, cl.z)));
-      c0.assign(mix(c0, vec3(0.86, 0.9, 0.95), smoothstep(1, 25, cl.y).mul(U.iceShow)));
+      albedo.assign(mix(albedo, vec3(0.08, 0.2, 0.32), river.mul(0.85)));
+      albedo.assign(mix(albedo, vec3(0.1, 0.22, 0.3), smoothstep(0.2, 2, cl.z)));
+      albedo.assign(mix(albedo, vec3(0.86, 0.9, 0.95), smoothstep(1, 25, cl.y).mul(U.iceShow)));
       // the snow that comes down the mountains in an ice age and goes back after (the winter snow, well below deep time's
       // equilibrium line), less on steep faces
-      c0.assign(mix(c0, vec3(0.9, 0.93, 0.97), smoothstep(U.ela.sub(1800), U.ela.sub(1200), alt).mul(float(1).sub(steep.mul(0.55))).mul(U.iceShow)));
+      albedo.assign(mix(albedo, vec3(0.9, 0.93, 0.97), smoothstep(U.ela.sub(1800), U.ela.sub(1200), alt).mul(float(1).sub(steep.mul(0.55))).mul(U.iceShow)));
     });
     // overlays (geology, rain, biome, flood, the city's): a colour ramp over the ground
     If(U.overlayMix.greaterThan(0.001), () => {
-      const o = U.overlay, ov = bilinear(ovl, p), ramp = t => mix(mix(vec3(0.15, 0.25, 0.6), vec3(0.2, 0.75, 0.45), smoothstep(0, 0.5, t)), vec3(0.98, 0.85, 0.2), smoothstep(0.5, 1, t));
+      const o = U.overlay, ramp = t => mix(mix(vec3(0.15, 0.25, 0.6), vec3(0.2, 0.75, 0.45), smoothstep(0, 0.5, t)), vec3(0.98, 0.85, 0.2), smoothstep(0.5, 1, t));
       const geoC = (code) => { const c = code.round(); return select(c.equal(0), vec3(0.85, 0.75, 0.45), select(c.equal(1), vec3(0.9, 0.6, 0.35), select(c.equal(2), vec3(0.45, 0.45, 0.55), select(c.equal(3), vec3(0.85, 0.85, 0.7), select(c.equal(4), vec3(0.85, 0.35, 0.4), select(c.equal(5), vec3(0.25, 0.25, 0.3), select(c.equal(6), vec3(0.55, 0.4, 0.65), vec3(0.6, 0.6, 0.6)))))))); };
       const biomeC = b => { const c = b.round(); return select(c.equal(1), vec3(0.95, 0.88, 0.6), select(c.equal(2), vec3(0.45, 0.6, 0.55), select(c.equal(3), vec3(0.6, 0.8, 0.35), select(c.equal(4), vec3(0.2, 0.55, 0.2), select(c.equal(5), vec3(0.2, 0.45, 0.25), select(c.equal(6), vec3(0.1, 0.35, 0.25), select(c.equal(7), vec3(0.05, 0.4, 0.3), select(c.equal(8), vec3(0.65, 0.55, 0.45), select(c.equal(9), vec3(0.85, 0.75, 0.45), select(c.equal(10), vec3(0.65, 0.75, 0.6), select(c.equal(11), vec3(0.55, 0.52, 0.5), select(c.equal(12), vec3(0.97, 0.97, 1), vec3(0.2, 0.35, 0.6))))))))))))); };
       const oc = select(o.equal(1), geoC(cl.z), select(o.equal(2), ramp(ov.x), select(o.equal(3), biomeC(cl.x), select(o.equal(4), mix(vec3(0.75, 0.75, 0.7), vec3(0.1, 0.35, 0.95), smoothstep(0, 3, cl.w)), ramp(ov.z)))));
       // (the flood zone and the city's overlays only where they say something: elsewhere the land shows through)
       const k = select(o.equal(4), smoothstep(0.01, 0.2, cl.w).mul(0.85).add(0.15), select(o.equal(5), smoothstep(0.02, 0.25, ov.z).mul(0.8), float(0.85)));
-      c0.assign(mix(c0, oc, U.overlayMix.mul(k)));
+      albedo.assign(mix(albedo, oc, U.overlayMix.mul(k)));
     });
-    return vec4(c0, 1);
+    // the normal: the ground's, bent by the materials' own maps close up (top-down mapping: x along x, the map's y along -z)
+    const bump = nearK.mul(0.75).mul(float(1).sub(wet.mul(0.5)));
+    const N = normalize(N0.add(vec3(tn.x, 0, tn.y.negate()).mul(bump)));
+    // under trees: how much of the sky the canopy hides (for the ambient light and the light through the leaves)
+    const under = sf.w.mul(float(1).sub(sf.z)).mul(U.mode);
+    const rough = mix(float(0.93), float(0.38), wet).sub(W1.w.mul(0.2));
+    return mat4(vec4(albedo, rough), vec4(N, under), vec4(0), vec4(0));
   });
-  const albedo = shade();
-  mat.colorNode = albedo;
+  const S = surface();
+  const albedo = S.element(int(0)).xyz;
+  mat.colorNode = vec4(albedo, 1);
   // under trees: the sky is mostly hidden (occlusion of the sky's light), and what light there is comes green through the
   // leaves and off the trunks (the canopy's light, from the sun's): so a forest floor on foot is lit, dim and green, not
   // black and not sky-blue
-  const under = Fn(() => bilinear(surf, vXZ).w.mul(float(1).sub(bilinear(surf, vXZ).z)).mul(float(1).sub(clearedAt(vXZ))).mul(U.mode))();
+  const under = S.element(int(1)).w;
   mat.aoNode = float(1).sub(under.mul(0.6));
-  mat.emissiveNode = albedo.rgb.mul(U.canopyLight).mul(under);
-  // the normal: the grid's, plus the detail's within a few kilometres, plus the materials' own bumps near
-  mat.normalNode = Fn(() => {
-    const p = vXZ, camD = length(positionWorld.sub(cameraPosition)), n = gN;
-    // a material bump near the camera: the rock and grass maps' normals, triplanar-free (top-down), faded with distance
-    const tn = texture(tex.rock.normal, p.div(7)).xyz.mul(2).sub(1), bump = smoothstep(220, 30, camD).mul(0.6);
-    return transformNormalToView(normalize(n.add(vec3(tn.x, 0, tn.y.negate()).mul(bump))));
-  })();
-  mat.roughnessNode = float(0.92);
+  mat.emissiveNode = albedo.mul(U.canopyLight).mul(under);
+  mat.normalNode = transformNormalToView(S.element(int(1)).xyz);
+  mat.roughnessNode = S.element(int(0)).w;
   // the relief's own shadow on the sun's light (the near shadow map does trees and buildings)
   mat.receivedShadowNode = Fn(([shadow]) => shadow.mul(mix(bilinear(shadowBuf, vXZ), float(1), beyond(vXZ))));
   const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false; mesh.receiveShadow = true; mesh.castShadow = false; mesh.name = 'terrain';
@@ -374,6 +489,14 @@ export function createTerrain(renderer, { grid, textures, canopyLight = null }) 
     groundBL: xz => bilinear(hDisp, xz), vegBL: xz => bilinear(surf, xz, 'w'),
     cellAt: xz => { const c = cellOf(floor(xz.x.sub(ox).div(dx)), floor(xz.y.sub(oz).div(dx))), sv = surf.element(c), cv = cls.element(c); return { slope: sv.x, wet: sv.z, biome: cv.x }; },
     coverNearest: xz => coverAt(xz),
+    // the nearest river's (distance outside its bank, + on land; its water level; 1 if there is one)
+    riverNode: xz => riverAt(xz),
+    // for the grass (render/grass.js), compute-safe: each reads only its own buffers
+    grassFields: {
+      biome: xz => cls.element(cellOf(gridF(xz).x.round(), gridF(xz).y.round())).x.round(), veg: xz => bilinear(surf, xz, 'w'), slope: xz => bilinear(surf, xz, 'x'), wet: xz => bilinear(surf, xz, 'z'),
+      cover: xz => coverAt(xz).round(), bank: xz => { const r = riverAt(xz); return select(r.z.greaterThan(0.5), r.x, float(99)); }, edit: xz => editAt(xz).y,
+      rain: xz => bilinear(ovl, xz, 'x'), inside: xz => float(1).sub(beyond(xz)),
+    },
     editWeightNearest: xz => { const i = floor(xz.x.sub(E.ox).div(E.dx)), k = floor(xz.y.sub(E.oz).div(E.dx)), inside = i.greaterThanEqual(0).and(k.greaterThanEqual(0)).and(i.lessThan(float(E.nx))).and(k.lessThan(float(E.nz)));
       return select(inside, editBuf.element(clamp(int(k), 0, E.nz.sub(1)).mul(E.nx).add(clamp(int(i), 0, E.nx.sub(1)))).y, float(0)).mul(E.on); },
     // 1 where the finished world says this is land or inland water, not the sea (0 during deep time and outside the region)

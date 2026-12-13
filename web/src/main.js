@@ -13,20 +13,24 @@ import { workerWorld } from './world/climatefields.js';
 import { buildPack } from './world/build.js';
 import { fetchPack } from './world/packio.js';
 import { createWorld } from './world/access.js';
-import { packSegments } from './world/channels.js';
+import { packSegments, bankOffset } from './world/channels.js';
 import { createTerrain } from './render/terrain.js';
 import { createSky } from './render/sky.js';
 import { createSea } from './render/sea.js';
 import { createWater } from './render/water.js';
 import { createFlood } from './render/flood.js';
 import { createVegetation } from './render/vegetation.js';
+import { createGroundGrass } from './render/grass.js';
+import { noiseTexture } from 'daedala/nodes/ground';
 import { createWeather } from './render/weather.js';
-import { loadSets } from './render/textures.js';
+import { loadArrays } from './render/textures.js';
 import { createCamera } from './shell/camera.js';
 import { createUI } from './shell/ui.js';
 import { createDirector } from './shell/director.js';
 import { createPerf } from './shell/perf.js';
 import { skyUniforms, horizonRadiance, createSkyEnvironment } from 'daedala/nodes/sky';
+import { bridgeType } from 'daedala/city';
+import { createResolution } from 'daedala/perf';
 
 const q = new URLSearchParams(location.search);
 const shot = q.has('shot');
@@ -34,7 +38,11 @@ if (shot) document.body.classList.add('shot');
 const fail = msg => { const e = document.getElementById('err'); e.style.display = 'flex'; e.textContent = msg; };
 window.__demo = { ready: false, fps: 0, frame: 0, phase: 'start' };
 
-const renderer = new THREE.WebGPURenderer({ antialias: false, logarithmicDepthBuffer: true, trackTimestamp: q.has('gpu') || q.has('perf') || q.has('perfapi') });
+// (depth: a reversed float buffer, precise from half a metre to the horizon, as the logarithmic one was; but no material writes
+// its own depth any more, so the GPU can skip shading what is hidden (early depth test, and an Apple GPU's hidden-surface
+// removal), and decals' depth bias (streets, water over the ground) works again: with a written depth it is ignored.
+// ?logdepth for the old way, to compare)
+const renderer = new THREE.WebGPURenderer({ antialias: false, ...(q.has('logdepth') ? { logarithmicDepthBuffer: true } : { reversedDepthBuffer: true }), trackTimestamp: q.has('gpu') || q.has('perf') || q.has('perfapi') });
 await renderer.init();
 if (!renderer.backend.isWebGPUBackend) fail('This page needs WebGPU (Chrome, Edge or Safari 26+).');
 renderer.setPixelRatio(q.has('scale') ? +q.get('scale') : Math.min(devicePixelRatio, 1.5)); renderer.setSize(innerWidth, innerHeight);
@@ -50,13 +58,13 @@ const state = { settings: { ...DEFAULTS, ...(fromHash?.settings ?? {}) }, stroke
 const quality = q.get('q') === 'low' ? 'low' : 'high';
 
 // ---- light, sky, haze
-const sky = createSky(scene);
+const sky = createSky(scene, { reversedDepth: renderer.reversedDepthBuffer === true });
 const sun = new THREE.DirectionalLight(0xffffff, 3); scene.add(sun, sun.target);
-sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.6;
+sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.6; sun.shadow.autoUpdate = false;
 Object.assign(sun.shadow.camera, { left: -600, right: 600, top: 600, bottom: -600, near: 10, far: 40000 });
 const hemi = new THREE.HemisphereLight(0xbfd8ff, 0x4a4030, 0.6); scene.add(hemi);
 const weather = createWeather({ sky }); scene.add(weather.mesh);
-let storm = 0, stormWas = false, shadowExt = 600, adapt = 1;
+let storm = 0, stormWas = false, shadowExt = 600, adapt = 1, shadowAt = null;
 const U = { tod: uniform(state.tod), night: uniform(0), sunDir: uniform(new THREE.Vector3()), haze: uniform(new THREE.Color(0.62, 0.72, 0.85)), hazeK: uniform(1 / 140000),
   // the haze's colour: the sky's own along the view (0), or U.haze (1: the night's, the storm's grey)
   hazeMix: uniform(0),
@@ -126,7 +134,7 @@ const ui = createUI({
 });
 ui.progress(0.05, 'Photo-scanned ground: rock, scree, grass, forest floor, sand, soil, gravel, snow…');
 const names = ['rock', 'scree', 'grass', 'forest', 'sand', 'soil', 'gravel', 'snow'];
-const sets = await loadSets(names), textures = Object.fromEntries(names.map((k, i) => [k, sets[i]]));
+const textures = await loadArrays(names);
 let world = seedWorld(state.settings, state.strokes, quality);
 const terrain = createTerrain(renderer, { grid: world.grid, textures, canopyLight: U.canopyLight });
 scene.add(terrain.mesh);
@@ -140,6 +148,7 @@ const nav = createCamera(camera, renderer.domElement, { groundAt: (x, z) => Math
 nav.lookAt(new THREE.Vector3(-14000, 16000, 22000), new THREE.Vector3(0, 0, 0));
 const flood = createFlood(renderer, { world: worldApi, U, skyU }); scene.add(flood.group);
 const veg = createVegetation(renderer, { world: worldApi, U, terrain }); scene.add(veg.group);
+const grass = createGroundGrass(renderer, { terrain, textures, noise: noiseTexture({ size: 256, cells: 32, seed: 23 }) }); scene.add(grass.group); grass.group.visible = false;
 
 // ---- the city (its module if it is there, else the stub), and what the shell gives it
 const worldListeners = new Set();
@@ -207,10 +216,23 @@ async function applyPack(p) {
   status('Founding the city…');
   try { await city.build(p, { onProgress: f => status(`Growing the city… ${Math.round(f * 100)} %`) }); } catch (e) { console.error('city.build failed', e); }
   city.group.visible = true; editsVersion = -1; coverVersion = -1; syncCity(); syncCover();
+  water.setPiers(bridgePiers(city.plan, p));
   { const f = city.focus?.(); if (f) terrain.U.town.value.set(f.centre[0], f.centre[1], f.radius ?? 2500); else terrain.U.town.value.set(0, 0, 0); }
   for (const cb of worldListeners) cb(p);
   if (!q.has('cam') && !director?.active) openingView();
+  dynres?.reset();   // (the frames spent making the world and the city said nothing about drawing it)
   status(`${(p.deepTime.years / 1e6).toFixed(1)} million years · ${p.rivers.length} river reaches · ${p.lakes.length} lakes · the main river ${p.flood.qMean.toFixed(0)} m³/s`);
+}
+// the piers of the city's street bridges that stand in a river (as Daedala's addBridge sets them out by the bridge's type:
+// masonry arches every 18 m or so, beams every 45; a steel arch or a suspension bridge has none in the water), for the
+// water's white water round them
+function bridgePiers(plan, p) {
+  const out = []; if (!plan?.bridgeSites) return out;
+  for (const b of plan.bridgeSites) {
+    const L = Math.hypot(b.b[0] - b.a[0], b.b[1] - b.a[1]), type = bridgeType(L, b.year), k = type === 'masonry' ? Math.max(1, Math.round(L / 18)) : type === 'beam' ? Math.max(1, Math.round(L / 45)) : 0;
+    for (let j = 1; j < k; j++) { const x = b.a[0] + (b.b[0] - b.a[0]) * j / k, z = b.a[1] + (b.b[1] - b.a[1]) * j / k; if (worldApi.waterAt(x, z).kind || (worldApi.channels && bankOffset(worldApi.channels, p.grid, x, z) < 0)) out.push({ x, z, r: type === 'masonry' ? 1.5 : 1.2, year: b.year }); }
+  }
+  return out;
 }
 // the first view of a world: from inland, above the hills behind the city, looking past it to its harbour and the coast,
 // low enough that the city fills a good part of the frame
@@ -340,12 +362,16 @@ try { shafts = godrays(scenePass.getTextureNode('depth'), camera, sun); shafts.r
 catch (e) { console.warn('no sun shafts', e); shafts = null; }
 const outPlain = q.has('noaa') ? graded : smaa(graded), outShafts = shafts ? (q.has('noaa') ? graded.add(shafts.getTextureNode().r.mul(shaftLight)) : smaa(graded.add(shafts.getTextureNode().r.mul(shaftLight)))) : outPlain;
 post.outputNode = outPlain;
+// dynamic resolution: the scene drawn at a smaller scale while frames run late, back up when there is room (Daedala's perf:
+// steps of a tenth, at most one a second, a scale that failed not retried at once). Off for the tools (?shot, ?perfapi) so
+// their pictures and measurements are at full scale; ?dynres=0 turns it off, ?fps= sets the target (60)
+const dynres = q.has('shot') || q.has('perfapi') || q.get('dynres') === '0' ? null : createResolution({ target: 1000 / +(q.get('fps') ?? 60), min: 0.6, max: 1, apply: s => { scenePass.setResolutionScale(s); window.__demo.scale = s; } });
 function setShafts(on) { if (!shafts || on === shaftsOn || q.has('noshafts')) return; shaftsOn = on; post.outputNode = on ? outShafts : outPlain; post.needsUpdate = true; }
 // ?perf: the cost of each part of the picture (shell/perf.js); every part can be switched off to read its cost
-let usePost = true, runSims = true, seaOn = true;
+let usePost = true, runSims = true, seaOn = true, grassOn = !q.has('nograss');
 const vis = (...objs) => on => { for (const o of objs) o.visible = on; };
 const perf = q.has('perf') || q.has('perfapi') ? createPerf({ renderer, show: q.has('perf'), frame: () => frame(), parts: {
-  terrain: { set: vis(terrain.mesh) }, trees: { set: on => { veg.enabled = on; } }, sea: { set: on => { sea.mesh.visible = seaOn = on; } }, water: { set: vis(waterRoot) },
+  terrain: { set: vis(terrain.mesh) }, trees: { set: on => { veg.enabled = on; } }, grass: { set: on => { grassOn = on; if (!on) grass.group.visible = false; else grass.refresh(camera); } }, sea: { set: on => { sea.mesh.visible = seaOn = on; } }, water: { set: vis(waterRoot) },
   sky: { set: vis(sky.dome, sky.stars) }, city: { set: on => { cityRoot.visible = on; } }, flood: { set: vis(flood.group) },
   shadows: { set: on => { sun.castShadow = on; } }, post: { set: on => { usePost = on; } }, sims: { set: on => { runSims = on; } },
 } }) : null;
@@ -389,7 +415,7 @@ if (q.has('flood')) toggleFlood();
 let last = performance.now(), frames = 0, acc = 0;
 function frame() {
   perf?.begin();
-  const now = performance.now(), dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const now = performance.now(), dt = Math.min(0.05, (now - last) / 1000); dynres?.feed(now - last); last = now;
   director.update(dt);
   nav.update(dt);
   if (dtm && !busy && runSims) {
@@ -405,7 +431,7 @@ function frame() {
   }
   if (state.todTarget != null) { const d = state.todTarget - state.tod; if (Math.abs(d) < 0.01) { setTime(state.todTarget); state.todTarget = null; } else setTime(state.tod + Math.sign(d) * Math.min(Math.abs(d), dt * (state.todRate ?? 1))); }
   if (state.yearTarget != null && state.yearRate) { const y = state.year ?? state.yearTarget, d = state.yearTarget - y; state.year = Math.abs(d) < 1 ? state.yearTarget : y + Math.sign(d) * Math.min(Math.abs(d), dt * state.yearRate); city.setYear(state.year); if (state.year === state.yearTarget) state.yearTarget = null; }
-  terrain.update(camera);
+  terrain.update(camera); water.year = state.year ?? 2020;
   if (seaOn) sea.update(dt, camera, dtm ? dtm.seaNow : 0);
   // the storm's weather: the sky closes in and rain falls while the flood runs (and a little before it peaks)
   { const want = flood.running ? (flood.time < 4800 ? 1 : 0.4) : 0; storm += (want - storm) * Math.min(1, dt * 0.6);
@@ -417,7 +443,8 @@ function frame() {
     } else { U.hazeK.value = 1 / 140000; if (stormWas) setTime(state.tod); }
     stormWas = storm > 0.01; }
   if (flood.running && runSims) { flood.step(Math.min(dt, 0.05) * 120); if (window.__demo.frame % 30 === 0) ui.setFloodNote(`Storm hour ${(flood.time / 3600).toFixed(1)} · the river at ${flood.peakQ().toFixed(0)} m³/s · ${(flood.flooded() / 1e4).toFixed(0)} ha under 30 cm or more`); }
-  if (pack) { city.update?.(dt, { camera, tod: state.tod, night: U.night.value, time: now / 1000 }); syncCity(); syncCover(); veg.update(camera); cityGlow(); }
+  if (pack) { city.update?.(dt, { camera, tod: state.tod, night: U.night.value, time: now / 1000 }); syncCity(); syncCover(); veg.update(camera); cityGlow();
+    if (grassOn) grass.update(camera, camera.position.y - groundAt(camera.position.x, camera.position.z)); }
   // the near shadows follow what the camera looks at; the relief's shadows are redone as the sun moves or the land changes
   // (the map's reach follows the camera's height: about 90 m either side on foot, so sun flecks through a canopy are a
   // tenth of a metre across, out to 600 m from the air)
@@ -425,6 +452,11 @@ function frame() {
     const ext = Math.min(600, Math.max(90, above * 2.5 + 70)), ahead = Math.min(ext * 0.7, above * 1.5 + 40);
     if (Math.abs(ext - shadowExt) > shadowExt * 0.08) { shadowExt = ext; Object.assign(sun.shadow.camera, { left: -ext, right: ext, top: ext, bottom: -ext }); sun.shadow.camera.updateProjectionMatrix(); sun.shadow.normalBias = 0.6 * ext / 600 + 0.05; }
     sun.target.position.copy(camera.position).addScaledVector(d, ahead); sun.target.position.y = groundAt(sun.target.position.x, sun.target.position.z); sun.position.copy(sun.target.position).addScaledVector(light.sunDir, 20000);
+    // (the shadow map is drawn again every frame near the ground; higher up every second or fourth frame, or at once when
+    // the view has moved a fifth of the map or the sun has moved: between, the last map is read with the matrices it was
+    // drawn with, so what stands still keeps its shadow exactly; only moving things' shadows lag a frame or three)
+    const every = above < 40 ? 1 : above < 250 ? 2 : 4, moved = shadowAt ? shadowAt.distanceTo(sun.target.position) > ext * 0.2 : true;
+    if (window.__demo.frame % every === 0 || moved || shadowsDirty || storm > 0.01) { sun.shadow.needsUpdate = true; (shadowAt ??= new THREE.Vector3()).copy(sun.target.position); }
     // the eye adapts: under a canopy on foot the picture opens up (a heuristic from the tree cover round the camera)
     const canopy = pack && above < 40 ? worldApi.sample('vegetation', camera.position.x, camera.position.z) : 0, want = 1 + 0.7 * canopy * Math.max(0, Math.min(1, (40 - above) / 32)) * light.day;
     adapt += (want - adapt) * Math.min(1, dt * 1.5); renderer.toneMappingExposure = light.exposure * adapt;
@@ -447,4 +479,4 @@ function frame() {
 }
 renderer.setAnimationLoop(frame);
 addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
-Object.assign(window, { __start: p => start(p), __terrain: terrain, __world: worldApi, __cam: camera, __nav: nav, __pack: () => pack, __dtm: () => dtm, __city: city, __flood: flood, __act: a => act(a), __setTime: setTime, __director: director, __veg: veg });
+Object.assign(window, { __start: p => start(p), __water: water, __piers: () => bridgePiers(city.plan, pack), __terrain: terrain, __world: worldApi, __cam: camera, __nav: nav, __pack: () => pack, __dtm: () => dtm, __city: city, __flood: flood, __act: a => act(a), __setTime: setTime, __director: director, __veg: veg });

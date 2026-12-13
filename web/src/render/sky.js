@@ -6,8 +6,11 @@ import { SkyMesh } from 'three/addons/objects/SkyMesh.js';
 import { Fn, positionWorld, cameraPosition, normalize, vec3, vec4, float, uniform, smoothstep, pow, max, fract, sin, dot, floor, mix } from 'three/tsl';
 import { latitudeOf } from '../world/params.js';
 
-export function createSky(scene) {
+export function createSky(scene, { reversedDepth = false } = {}) {
   const dome = new SkyMesh(); dome.scale.setScalar(450000);
+  // (SkyMesh puts its dome on the far plane by setting z = w: depth 1, which in a reversed depth buffer is the near plane;
+  // there the far plane is z = 0)
+  if (reversedDepth) { const v = dome.material.vertexNode; dome.material.vertexNode = vec4(v.x, v.y, float(0), v.w); }
   dome.turbidity.value = 2.2; dome.rayleigh.value = 1.1; dome.mieCoefficient.value = 0.004; dome.mieDirectionalG.value = 0.82;
   dome.cloudCoverage.value = 0.35; dome.cloudDensity.value = 0.45; dome.cloudScale.value = 0.00025; dome.cloudSpeed.value = 0.00001;
   scene.add(dome);
