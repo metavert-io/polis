@@ -4,7 +4,7 @@
 
 A world and city simulation made with [Daedala](https://github.com/metavert-io/daedala) and shown live in three.js WebGPU. It is not a game: there are no scores, budgets or goals. A region's land is shaped by geology and water, and a town is founded where the land says it should be and grows into a city over about 900 years, from a village in 1100 to the modern city, with its economy, its transport, a great fire, its ships and its nights. The place is invented.
 
-<!-- DEMO_REEL -->
+https://github.com/user-attachments/assets/aeb3cd2e-09cf-483e-9c47-9ad8606ab461
 
 - **Watch it happen:** a tour of about three and a half minutes.
 - **Shape a world:** nine sliders and drawing tools (paint land or sea, draw a mountain spine, nudge a river) seed a coast, and millions of years run on the GPU in under a minute while you watch. The address holds the world's short code, so anyone who opens it gets the same world.
